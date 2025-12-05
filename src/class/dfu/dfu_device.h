@@ -61,6 +61,25 @@ void tud_dfu_finish_flashing(uint8_t status);
 // During this period, USB host won't try to communicate with us.
 uint32_t tud_dfu_get_timeout_cb(uint8_t alt, uint8_t state);
 
+typedef struct {
+  dfu_state_t state;
+  uint16_t block;
+  uint16_t length;
+  uint8_t const *buffer;
+} tud_dfu_get_status_request_t;
+
+typedef struct {
+  bool invoke_download;
+  bool invoke_manifest;
+} tud_dfu_get_status_control_t;
+
+// Optional override invoked when the host issues DFU_GETSTATUS. When implemented, the callback
+// can tailor the returned state, status and poll timeout using the provided request context. The
+// response contents are applied verbatim and can be used to implement protocol variants such as
+// DfuSe that drive operations from successive GETSTATUS transactions. Return true when the
+// response has been populated, or false to fall back to the default handling.
+bool tud_dfu_get_status_cb(uint8_t alt, tud_dfu_get_status_request_t const *request, dfu_status_response_t *response, tud_dfu_get_status_control_t *control);
+
 // Invoked when received DFU_DNLOAD (wLength>0) following by DFU_GETSTATUS (state=DFU_DNBUSY) requests
 // This callback could be returned before flashing op is complete (async).
 // Once finished flashing, application must call tud_dfu_finish_flashing()

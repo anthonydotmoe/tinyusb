@@ -56,6 +56,13 @@ typedef struct {
   bool     flashing_in_progress;
   uint16_t block;
   uint16_t length;
+
+  dfu_state_t next_state;
+  dfu_status_t next_status;
+  uint32_t poll_timeout;
+  bool status_pending;
+  bool invoke_download;
+  bool invoke_manifest;
 } dfu_state_ctx_t;
 
 static dfu_state_ctx_t _dfu_ctx;
@@ -66,11 +73,19 @@ static void reset_state(void) {
   _dfu_ctx.state = DFU_IDLE;
   _dfu_ctx.status = DFU_STATUS_OK;
   _dfu_ctx.flashing_in_progress = false;
+  _dfu_ctx.poll_timeout = 0;
+  _dfu_ctx.next_state = DFU_IDLE;
+  _dfu_ctx.next_status = DFU_STATUS_OK;
+  _dfu_ctx.status_pending = false;
+  _dfu_ctx.invoke_download = false;
+  _dfu_ctx.invoke_manifest = false;
 }
 
 static bool reply_getstatus(uint8_t rhport, const tusb_control_request_t* request, dfu_state_t state, dfu_status_t status, uint32_t timeout);
 static bool process_download_get_status(uint8_t rhport, uint8_t stage, const tusb_control_request_t* request);
 static bool process_manifest_get_status(uint8_t rhport, uint8_t stage, const tusb_control_request_t* request);
+static uint32_t poll_timeout_from_response(dfu_status_response_t const *resp);
+static void set_poll_timeout_bytes(uint32_t timeout, dfu_status_response_t *resp);
 
 //--------------------------------------------------------------------+
 // Weak stubs: invoked if no strong implementation is available
@@ -88,6 +103,14 @@ TU_ATTR_WEAK uint16_t tud_dfu_upload_cb(uint8_t alt, uint16_t block_num, uint8_t
   (void) data;
   (void) length;
   return 0;
+}
+
+TU_ATTR_WEAK bool tud_dfu_get_status_cb(uint8_t alt, tud_dfu_get_status_request_t const *request, dfu_status_response_t *response, tud_dfu_get_status_control_t *control) {
+  (void) alt;
+  (void) request;
+  (void) response;
+  (void) control;
+  return false;
 }
 
 //--------------------------------------------------------------------+
@@ -318,10 +341,12 @@ bool dfu_moded_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control
       case DFU_REQUEST_GETSTATUS:
         switch (_dfu_ctx.state) {
           case DFU_DNLOAD_SYNC:
+          case DFU_DNBUSY:
             return process_download_get_status(rhport, stage, request);
             break;
 
           case DFU_MANIFEST_SYNC:
+          case DFU_MANIFEST:
             return process_manifest_get_status(rhport, stage, request);
             break;
 
@@ -365,27 +390,50 @@ void tud_dfu_finish_flashing(uint8_t status) {
 static bool process_download_get_status(uint8_t rhport, uint8_t stage, const tusb_control_request_t* request) {
   if (stage == CONTROL_STAGE_SETUP) {
     // only transition to next state on CONTROL_STAGE_ACK
-    dfu_state_t next_state;
-    uint32_t timeout;
+    dfu_status_response_t resp;
+    dfu_state_t next_state = _dfu_ctx.flashing_in_progress ? DFU_DNBUSY : DFU_DNLOAD_IDLE;
+    dfu_status_t next_status = _dfu_ctx.status;
+    uint32_t timeout = _dfu_ctx.flashing_in_progress ? tud_dfu_get_timeout_cb(_dfu_ctx.alt, (uint8_t)next_state) : 0;
 
-    if (_dfu_ctx.flashing_in_progress) {
-      next_state = DFU_DNBUSY;
-      timeout = tud_dfu_get_timeout_cb(_dfu_ctx.alt, (uint8_t)next_state);
-    } else {
-      next_state = DFU_DNLOAD_IDLE;
-      timeout = 0;
+    tud_dfu_get_status_request_t cb_request = {
+      .state  = _dfu_ctx.state,
+      .block  = _dfu_ctx.block,
+      .length = _dfu_ctx.length,
+      .buffer = _transfer_buf,
+    };
+    tud_dfu_get_status_control_t cb_control = {
+      .invoke_download = (_dfu_ctx.length > 0),
+      .invoke_manifest = false,
+    };
+
+    resp.bStatus = (uint8_t)next_status;
+    set_poll_timeout_bytes(timeout, &resp);
+    resp.bState = (uint8_t)next_state;
+    resp.iString = 0;
+
+    if (tud_dfu_get_status_cb(_dfu_ctx.alt, &cb_request, &resp, &cb_control)) {
+      next_state = (dfu_state_t)resp.bState;
+      next_status = (dfu_status_t)resp.bStatus;
+      timeout = poll_timeout_from_response(&resp);
     }
 
-    return reply_getstatus(rhport, request, next_state, _dfu_ctx.status, timeout);
-  } else if (stage == CONTROL_STAGE_ACK) {
-    if (_dfu_ctx.flashing_in_progress) {
-      _dfu_ctx.state = DFU_DNBUSY;
+    _dfu_ctx.next_state = next_state;
+    _dfu_ctx.next_status = next_status;
+    _dfu_ctx.poll_timeout = timeout;
+    _dfu_ctx.invoke_download = cb_control.invoke_download && (resp.bStatus == DFU_STATUS_OK);
+    _dfu_ctx.invoke_manifest = cb_control.invoke_manifest && (resp.bStatus == DFU_STATUS_OK);
+    _dfu_ctx.status_pending = true;
+
+    return tud_control_xfer(rhport, request, &resp, sizeof(dfu_status_response_t));
+  } else if (stage == CONTROL_STAGE_ACK && _dfu_ctx.status_pending) {
+    _dfu_ctx.status_pending = false;
+    _dfu_ctx.status = _dfu_ctx.next_status;
+    _dfu_ctx.state = _dfu_ctx.next_state;
+    _dfu_ctx.flashing_in_progress = (_dfu_ctx.state == DFU_DNBUSY);
+
+    if (_dfu_ctx.invoke_download) {
       tud_dfu_download_cb(_dfu_ctx.alt, _dfu_ctx.block, _transfer_buf, _dfu_ctx.length);
-    } else {
-      _dfu_ctx.state = DFU_DNLOAD_IDLE;
     }
-  } else {
-    // nothing to do
   }
 
   return true;
@@ -394,27 +442,50 @@ static bool process_download_get_status(uint8_t rhport, uint8_t stage, const tus
 static bool process_manifest_get_status(uint8_t rhport, uint8_t stage, const tusb_control_request_t* request) {
   if (stage == CONTROL_STAGE_SETUP) {
     // only transition to next state on CONTROL_STAGE_ACK
-    dfu_state_t next_state;
-    uint32_t timeout;
+    dfu_status_response_t resp;
+    dfu_state_t next_state = _dfu_ctx.flashing_in_progress ? DFU_MANIFEST : DFU_IDLE;
+    dfu_status_t next_status = _dfu_ctx.status;
+    uint32_t timeout = _dfu_ctx.flashing_in_progress ? tud_dfu_get_timeout_cb(_dfu_ctx.alt, (uint8_t)next_state) : 0;
 
-    if (_dfu_ctx.flashing_in_progress) {
-      next_state = DFU_MANIFEST;
-      timeout = tud_dfu_get_timeout_cb(_dfu_ctx.alt, next_state);
-    } else {
-      next_state = DFU_IDLE;
-      timeout = 0;
+    tud_dfu_get_status_request_t cb_request = {
+      .state  = _dfu_ctx.state,
+      .block  = _dfu_ctx.block,
+      .length = _dfu_ctx.length,
+      .buffer = _transfer_buf,
+    };
+    tud_dfu_get_status_control_t cb_control = {
+      .invoke_download = (_dfu_ctx.length > 0),
+      .invoke_manifest = false,
+    };
+
+    resp.bStatus = (uint8_t)next_status;
+    set_poll_timeout_bytes(timeout, &resp);
+    resp.bState = (uint8_t)next_state;
+    resp.iString = 0;
+
+    if (tud_dfu_get_status_cb(_dfu_ctx.alt, &cb_request, &resp, &cb_control)) {
+      next_state = (dfu_state_t)resp.bState;
+      next_status = (dfu_status_t)resp.bStatus;
+      timeout = poll_timeout_from_response(&resp);
     }
 
-    return reply_getstatus(rhport, request, next_state, _dfu_ctx.status, timeout);
-  } else if (stage == CONTROL_STAGE_ACK) {
-    if (_dfu_ctx.flashing_in_progress) {
-      _dfu_ctx.state = DFU_MANIFEST;
+    _dfu_ctx.next_state = next_state;
+    _dfu_ctx.next_status = next_status;
+    _dfu_ctx.poll_timeout = timeout;
+    _dfu_ctx.invoke_download = cb_control.invoke_download && (resp.bStatus == DFU_STATUS_OK);
+    _dfu_ctx.invoke_manifest = cb_control.invoke_manifest && (resp.bStatus == DFU_STATUS_OK);
+    _dfu_ctx.status_pending = true;
+    
+    return tud_control_xfer(rhport, request, &resp, sizeof(dfu_status_response_t));
+  } else if (stage == CONTROL_STAGE_ACK && _dfu_ctx.status_pending) {
+    _dfu_ctx.status_pending = false;
+    _dfu_ctx.status = _dfu_ctx.next_status;
+    _dfu_ctx.state = _dfu_ctx.next_state;
+    _dfu_ctx.flashing_in_progress = (_dfu_ctx.state == DFU_DNBUSY) || (_dfu_ctx.state == DFU_MANIFEST);
+
+    if (_dfu_ctx.invoke_manifest) {
       tud_dfu_manifest_cb(_dfu_ctx.alt);
-    } else {
-      _dfu_ctx.state = DFU_IDLE;
     }
-  } else {
-    // nothing to do
   }
 
   return true;
@@ -424,13 +495,23 @@ static bool reply_getstatus(uint8_t rhport, const tusb_control_request_t* reques
                             dfu_status_t status, uint32_t timeout) {
   dfu_status_response_t resp;
   resp.bStatus = (uint8_t)status;
-  resp.bwPollTimeout[0] = TU_U32_BYTE0(timeout);
-  resp.bwPollTimeout[1] = TU_U32_BYTE1(timeout);
-  resp.bwPollTimeout[2] = TU_U32_BYTE2(timeout);
+  set_poll_timeout_bytes(timeout, &resp);
   resp.bState = (uint8_t)state;
   resp.iString = 0;
 
   return tud_control_xfer(rhport, request, &resp, sizeof(dfu_status_response_t));
+}
+
+static uint32_t poll_timeout_from_response(dfu_status_response_t const *resp) {
+  return (((uint32_t) resp->bwPollTimeout[2]) << 16) |
+         (((uint32_t) resp->bwPollTimeout[1]) <<  8) |
+         resp->bwPollTimeout[0];
+}
+
+static void set_poll_timeout_bytes(uint32_t timeout, dfu_status_response_t *resp) {
+  resp->bwPollTimeout[0] = TU_U32_BYTE0(timeout);
+  resp->bwPollTimeout[1] = TU_U32_BYTE1(timeout);
+  resp->bwPollTimeout[2] = TU_U32_BYTE2(timeout);
 }
 
 #endif
